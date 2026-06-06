@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OMNI-PARTICLE // ULTIMATE VERSION</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+        
+        /* 全屏画布 */
+        #canvas-container { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
+
+        /* HUD 界面 */
+        #ui-layer {
+            position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%);
+            z-index: 100; display: flex; gap: 15px;
+            background: rgba(10, 10, 10, 0.8);
+            padding: 15px 30px; border-radius: 50px;
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            backdrop-filter: blur(10px);
+            box-shadow: 0 0 30px rgba(0, 255, 255, 0.1);
+        }
+
+        .btn {
+            background: transparent; border: none; color: #888;
+            font-size: 14px; font-weight: bold; text-transform: uppercase;
+            cursor: pointer; padding: 10px 20px; border-radius: 20px;
+            transition: 0.3s; position: relative; overflow: hidden;
+        }
+
+        .btn:hover { color: #fff; background: rgba(255, 255, 255, 0.1); }
+        
+        .btn.active {
+            color: #000; background: #00ffff;
+            box-shadow: 0 0 20px #00ffff;
+        }
+
+        /* 状态指示 */
+        #status {
+            position: fixed; top: 30px; left: 30px; z-index: 100;
+            color: rgba(255, 255, 255, 0.5); font-size: 12px; letter-spacing: 2px;
+            pointer-events: none;
+        }
+        #status span { color: #00ffff; font-weight: bold; }
+
+        /* 摄像头小窗 (为了不遮挡视线，做得很小且半透明) */
+        #cam-preview {
+            position: fixed; top: 30px; right: 30px; width: 100px; height: 75px;
+            background: #000; border: 1px solid #333; z-index: 90;
+            opacity: 0.5; transform: scaleX(-1); border-radius: 8px;
+            transition: opacity 0.3s;
+        }
+        #cam-preview:hover { opacity: 1; border-color: #00ffff; }
+        video { width: 100%; height: 100%; object-fit: cover; }
+    </style>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="status">
+        SYSTEM: <span id="sys-stat">ONLINE</span> | HAND TRACKING: <span id="hand-stat">SEARCHING...</span>
+    </div>
+
+    <div id="cam-preview">
+        <video id="input-video" playsinline muted></video>
+    </div>
+
+    <div id="ui-layer">
+        <button class="btn active" onclick="switchMode('GALAXY')">Galaxy</button>
+        <button class="btn" onclick="switchMode('UNIVERSE')">Universe</button>
+        <button class="btn" onclick="switchMode('DNA')">Helix</button>
+        <button class="btn" onclick="switchMode('VORTEX')">Vortex</button>
+    </div>
+
+    <div id="canvas-container"></div>
+
+    <!-- MediaPipe Libraries -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        // --- 系统配置 ---
+        const CONFIG = {
+            count: 18000,          // 粒子数量 (足够多才能有层次感)
+            size: 0.8,             // 粒子基础大小
+            spread: 50,            // 扩散范围
+            lerpSpeed: 0.08        // 变形速度 (越小越平滑)
+        };
+
+        const STATE = {
+            mode: 'GALAXY',
+            time: 0,
+            handDetected: false,
+            handPos: new THREE.Vector3(0,0,0),
+            pinch: 0,
+            mouse: new THREE.Vector2(0,0)
+        };
+
+        // --- 1. 场景与相机 ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x000000, 0.02); // 黑色雾气增加深邃感
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+        camera.position.set(0, 20, 60);
+        camera.lookAt(0, 0, 0);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        container.appendChild(renderer.domElement);
+
+        // --- 2. 核心：高亮粒子纹理生成 (内存生成，防黑屏) ---
+        function getTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 32; canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            
+            // 绘制发光点：中心白 -> 中间亮色 -> 边缘透明
+            const grad = ctx.createRadialGradient(16,16,0, 16,16,16);
+            grad.addColorStop(0, 'rgba(255,255,255,1)');
+            grad.addColorStop(0.2, 'rgba(255,255,255,0.8)');
+            grad.addColorStop(0.5, 'rgba(255,255,255,0.2)');
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            
+            ctx.fillStyle = grad;
+            ctx.fillRect(0,0,32,32);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        // --- 3. 粒子系统构建 ---
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(CONFIG.count * 3);
+        const colors = new Float32Array(CONFIG.count * 3);
+        const targetPositions = new Float32Array(CONFIG.count * 3); // 目标位置缓存
+        const baseSizes = new Float32Array(CONFIG.count); // 每个粒子的独立大小
+
+        // 初始化粒子
+        const color1 = new THREE.Color(0x00ffff); // 青色
+        const color2 = new THREE.Color(0xff00ff); // 紫色
+
+        for(let i=0; i<CONFIG.count; i++) {
+            const i3 = i*3;
+            // 初始散开
+            positions[i3] = (Math.random()-0.5) * 100;
+            positions[i3+1] = (Math.random()-0.5) * 100;
+            positions[i3+2] = (Math.random()-0.5) * 100;
+            
+            // 目标初始化
+            targetPositions[i3] = positions[i3];
+            targetPositions[i3+1] = positions[i3+1];
+            targetPositions[i3+2] = positions[i3+2];
+
+            // 颜色初始化
+            colors[i3] = 1; colors[i3+1] = 1; colors[i3+2] = 1;
+            
+            // 随机大小，增加层次感
+            baseSizes[i] = Math.random(); 
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        geometry.setAttribute('size', new THREE.BufferAttribute(baseSizes, 1)); // 如果不用ShaderMaterial，这个属性需要配合修改，这里我们用原生PointsMaterial
+
+        // 使用原生材质保证兼容性，开启顶点颜色
+        const material = new THREE.PointsMaterial({
+            size: CONFIG.size,
+            map: getTexture(),
+            vertexColors: true, // 关键：启用顶点颜色
+            blending: THREE.AdditiveBlending, // 关键：发光叠加
+            depthWrite: false,
+            transparent: true,
+            opacity: 0.9
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        // --- 4. 后期处理 (Bloom - 视觉灵魂) ---
+        const composer = new EffectComposer(renderer);
+        composer.addPass(new RenderPass(scene, camera));
+        
+        const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+        bloomPass.threshold = 0;    // 阈值设为0，让所有粒子都发光
+        bloomPass.strength = 1.2;   // 强度
+        bloomPass.radius = 0.5;     // 扩散半径
+        composer.addPass(bloomPass);
+
+        // --- 5. 形状算法 (丰富层次与颜色) ---
+        function updateShape(mode) {
+            STATE.mode = mode;
+            const cnt = CONFIG.count;
+            const pos = geometry.attributes.position.array;
+            const col = geometry.attributes.color.array;
+            
+            // 按钮UI更新
+            document.querySelectorAll('.btn').forEach(b => {
+                b.classList.remove('active');
+                if(b.innerText.includes(mode.substring(0,3))) b.classList.add('active'); // 简单匹配
+            });
+
+            for(let i=0; i<cnt; i++) {
+                const i3 = i*3;
+                const r = i / cnt; // 0~1 归一化索引
+                let x, y, z;
+                let c = new THREE.Color(); // 临时颜色容器
+
+                if (mode === 'GALAXY') {
+                    // 银河：中心亮黄，边缘紫/蓝
+                    const branches = 3;
+                    const spin = (i % branches) * (Math.PI*2/branches);
+                    const radius = Math.pow(r, 0.5) * 35; // 越外越疏
+                    const angle = spin + (radius * 0.2);
+                    
+                    x = Math.cos(angle) * radius + (Math.random()-0.5)*2;
+                    z = Math.sin(angle) * radius + (Math.random()-0.5)*2;
+                    y = (Math.random()-0.5) * (35 - radius) * 0.3; // 中心厚，边缘薄
+
+                    // 颜色算法：中心(橙黄) -> 边缘(紫蓝)
+                    const centerDist = radius / 35;
+                    c.setHSL(0.6 + centerDist * 0.4, 0.8, 0.8 - centerDist * 0.4); 
+                    if(radius < 5) c.setHex(0xffaa55); // 核心亮橙色
+                }
+                else if (mode === 'UNIVERSE') {
+                    // 球状星团：斐波那契分布
+                    const phi = Math.acos(-1 + (2 * i) / cnt);
+                    const theta = Math.sqrt(cnt * Math.PI) * phi;
+                    const rad = 30;
+                    
+                    x = rad * Math.cos(theta) * Math.sin(phi);
+                    y = rad * Math.sin(theta) * Math.sin(phi);
+                    z = rad * Math.cos(phi);
+                    
+                    // 内部填充一些
+                    if(i % 3 === 0) { x*=Math.random(); y*=Math.random(); z*=Math.random(); }
+
+                    // 颜色算法：基于Y轴 (彩虹色)
+                    c.setHSL((y/30 + 0.5), 0.8, 0.6);
+                }
+                else if (mode === 'DNA') {
+                    // 双螺旋
+                    const t = r * Math.PI * 15;
+                    const radius = 8;
+                    const strand = (i % 2 === 0) ? 1 : -1; // 两条链
+                    
+                    x = Math.cos(t) * radius * strand;
+                    z = Math.sin(t) * radius * strand;
+                    y = (r - 0.5) * 80;
+
+                    // 颜色算法：两条链不同色
+                    if(strand === 1) c.setHex(0x00ff88); // 绿
+                    else c.setHex(0xff0055); // 红
+                    
+                    // 偶尔连接中间
+                    if(Math.random() > 0.95) { x*=0.1; z*=0.1; c.setHex(0xffffff); }
+                }
+                else if (mode === 'VORTEX') {
+                    // 龙卷风
+                    const radius = (r * 20) + 2;
+                    const angle = r * Math.PI * 20;
+                    y = (r - 0.5) * 60;
+                    x = Math.cos(angle) * radius;
+                    z = Math.sin(angle) * radius;
+
+                    // 颜色：基于高度，青色到蓝色
+                    c.setHSL(0.5 + r*0.2, 0.9, 0.6);
+                }
+
+                targetPositions[i3] = x;
+                targetPositions[i3+1] = y;
+                targetPositions[i3+2] = z;
+
+                // 直接更新颜色
+                col[i3] = c.r;
+                col[i3+1] = c.g;
+                col[i3+2] = c.b;
+            }
+            geometry.attributes.color.needsUpdate = true;
+        }
+
+        // 暴露给全局以便按钮调用
+        window.switchMode = updateShape;
+
+        // 初始化默认形状
+        updateShape('GALAXY');
+
+        // --- 6. 交互逻辑 (手势 + 鼠标) ---
+        const videoElement = document.getElementById('input-video');
+        
+        function onHandResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const lm = results.multiHandLandmarks[0];
+                STATE.handDetected = true;
+                document.getElementById('hand-stat').innerText = "TRACKING";
+                document.getElementById('hand-stat').style.color = "#00ff88";
+
+                // 映射手势坐标 (-1 to 1)
+                const x = (0.5 - lm[9].x) * 2; 
+                const y = (0.5 - lm[9].y) * 2;
+                
+                // 转换到 3D 空间范围
+                STATE.handPos.lerp(new THREE.Vector3(x * 40, y * 30, 10), 0.15);
+
+                // 捏合检测
+                const d = Math.hypot(lm[8].x - lm[4].x, lm[8].y - lm[4].y);
+                STATE.pinch = d < 0.05 ? 1 : 0;
+            } else {
+                STATE.handDetected = false;
+                document.getElementById('hand-stat').innerText = "SEARCHING...";
+                document.getElementById('hand-stat').style.color = "#888";
+                STATE.pinch = 0;
+                // 手消失时，位置缓慢归零
+                STATE.handPos.lerp(new THREE.Vector3(0,0,0), 0.05);
+            }
+        }
+
+        // 初始化 MediaPipe
+        try {
+            const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5 });
+            hands.onResults(onHandResults);
+
+            const cam = new Camera(videoElement, {
+                onFrame: async () => { await hands.send({image: videoElement}); },
+                width: 640, height: 480
+            });
+            cam.start();
+        } catch(e) {
+            console.warn("Camera init failed (likely not localhost)", e);
+        }
+
+        // 鼠标备用交互
+        document.addEventListener('mousemove', (e) => {
+            STATE.mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+            STATE.mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+        });
+
+        // --- 7. 动画主循环 ---
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const time = clock.getElapsedTime();
+            const pos = geometry.attributes.position.array;
+            
+            // 确定交互源
+            let interactPos = STATE.handDetected ? STATE.handPos : new THREE.Vector3(STATE.mouse.x * 40, STATE.mouse.y * 30, 0);
+            let isPinching = STATE.handDetected ? (STATE.pinch > 0.5) : false;
+            // 鼠标按下模拟捏合
+            if(!STATE.handDetected && document.mousedown) isPinching = true;
+
+            // 粒子更新
+            for(let i=0; i<CONFIG.count; i++) {
+                const i3 = i*3;
+
+                // 1. 获取目标
+                let tx = targetPositions[i3];
+                let ty = targetPositions[i3+1];
+                let tz = targetPositions[i3+2];
+
+                // 2. 噪声漂浮 (呼吸感)
+                const noise = Math.sin(time + i*0.1) * 2;
+                tx += noise;
+                ty += Math.cos(time + i*0.1) * 2;
+
+                // 3. 物理场交互 (斥力/引力)
+                const dx = tx - interactPos.x;
+                const dy = ty - interactPos.y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+
+                if(dist < 25) { // 影响半径
+                    const force = (25 - dist) / 25; // 0~1
+                    if(isPinching) {
+                        // 吸引 (黑洞模式)
+                        tx = interactPos.x + (Math.random()-0.5)*5;
+                        ty = interactPos.y + (Math.random()-0.5)*5;
+                        tz += 10 * force;
+                    } else {
+                        // 排斥 (推开模式)
+                        tx += dx * force * 2.0;
+                        ty += dy * force * 2.0;
+                        tz -= 10 * force; // 被推开时向后退
+                    }
+                }
+
+                // 4. 插值更新位置 (平滑移动)
+                pos[i3] += (tx - pos[i3]) * CONFIG.lerpSpeed;
+                pos[i3+1] += (ty - pos[i3+1]) * CONFIG.lerpSpeed;
+                pos[i3+2] += (tz - pos[i3+2]) * CONFIG.lerpSpeed;
+            }
+
+            // 整体旋转
+            particles.rotation.y = time * 0.05;
+            if(STATE.mode === 'VORTEX') particles.rotation.y = time * 0.2; // 龙卷风转快点
+
+            geometry.attributes.position.needsUpdate = true;
+            
+            // 使用后期处理渲染器
+            composer.render();
+        }
+
+        // 鼠标按下侦听
+        document.addEventListener('mousedown', () => document.mousedown = true);
+        document.addEventListener('mouseup', () => document.mousedown = false);
+
+        // 窗口自适应
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+
+    </script>
+</body>
+</html>
